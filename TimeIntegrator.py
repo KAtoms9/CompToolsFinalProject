@@ -15,3 +15,5 @@ class TimeIntegrator:
         for body in bodies:
             body.V = body.V + self.dt * body.F / body.mass
             body.R = body.R + self.dt * body.V
+            body.R = body.R + self.dt * body.V
+
