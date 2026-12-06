@@ -214,6 +214,200 @@ def export_lammps_dump(
 
 
 # =====================================================================
+# Suavizado de videos: frames intermedios y ventana de tiempo
+# =====================================================================
+
+
+def slice_time(sim: dict, t_range: tuple[float, float]) -> dict:
+    """Recorta la trayectoria a los frames con t0 <= t <= t1 (reduce costo de render)."""
+    t = np.asarray(sim["times"], dtype=np.float64)
+    idx = np.where((t >= t_range[0]) & (t <= t_range[1]))[0]
+    if idx.size < 2:
+        raise ValueError(f"t_range={t_range} no contiene al menos 2 frames.")
+    out = dict(sim)
+    out["times"] = t[idx]
+    out["r"] = sim["r"][idx]
+    if int(sim["dim"]) == 2:
+        out["theta"] = sim["theta"][idx]
+    else:
+        out["nu"] = sim["nu"][idx]
+    return out
+
+
+def interpolate_trajectory(sim: dict, subframes: int) -> dict:
+    """
+    Inserta `subframes - 1` frames entre cada par de frames guardados (todos los
+    originales se conservan). Las posiciones se interpolan linealmente usando la
+    imagen mínima periódica, así que una partícula que cruza la caja no "salta".
+    La orientación 2D interpola el ángulo por el camino corto; en 3D se interpola y
+    se renormaliza el vector. Es una aproximación visual (no recalcula la física):
+    es buena aquí porque en 2 unidades de tiempo la dirección apenas cambia
+    (sqrt(2*nu_r*dt) ~ 0.14 rad).
+    """
+    k = int(subframes)
+    if k <= 1:
+        return sim
+    L = float(sim["L"])
+    dim = int(sim["dim"])
+    r = np.asarray(sim["r"], dtype=np.float64)
+    t = np.asarray(sim["times"], dtype=np.float64)
+    F, N = r.shape[0], r.shape[1]
+    n_out = (F - 1) * k + 1
+
+    r_out = np.empty((n_out, N, dim), dtype=np.float32)
+    t_out = np.empty(n_out, dtype=np.float64)
+    if dim == 2:
+        th = np.asarray(sim["theta"], dtype=np.float64)
+        o_out = np.empty((n_out, N), dtype=np.float32)
+    else:
+        nu = np.asarray(sim["nu"], dtype=np.float64)
+        o_out = np.empty((n_out, N, 3), dtype=np.float32)
+
+    for f in range(F - 1):
+        d = r[f + 1] - r[f]
+        d -= L * np.rint(d / L)
+        if dim == 2:
+            dth = (th[f + 1] - th[f] + np.pi) % (2 * np.pi) - np.pi
+        for j in range(k):
+            s = j / k
+            o = f * k + j
+            r_out[o] = np.mod(r[f] + s * d, L)
+            t_out[o] = t[f] + s * (t[f + 1] - t[f])
+            if dim == 2:
+                o_out[o] = np.mod(th[f] + s * dth, 2 * np.pi)
+            else:
+                v = (1 - s) * nu[f] + s * nu[f + 1]
+                o_out[o] = v / np.linalg.norm(v, axis=1, keepdims=True)
+    r_out[-1] = np.mod(r[-1], L)
+    t_out[-1] = t[-1]
+    o_out[-1] = np.mod(th[-1], 2 * np.pi) if dim == 2 else nu[-1]
+
+    out = dict(sim)
+    out["r"], out["times"] = r_out, t_out
+    if dim == 2:
+        out["theta"] = o_out
+    else:
+        out["nu"] = o_out
+    return out
+
+
+# =====================================================================
+# Exportación a extended XYZ (mismos colores y datos que el dump)
+# =====================================================================
+
+
+def export_xyz(
+    sim_or_path: dict | str | Path,
+    xyz_path: str | Path,
+    cutoff_factor: float = 1.0,
+    frame_stride: int = 1,
+    box_dashes: bool = True,
+    log_min: float = -4.0,
+    log_max: float = 0.0,
+) -> Path:
+    """
+    Exporta la trayectoria a *extended XYZ* (lo leen OVITO, ASE, VMD con plugin, etc.)
+    con el mismo aspecto que los videos:
+
+      * Color RGB por partícula = jet(log10(s/N)) en [log_min, log_max] (como la Fig. 1).
+      * Monómeros aislados (cluster_size == 1) en gris (0.6, 0.6, 0.6).
+      * Caja punteada como esferas diminutas (especie "B") en negro.
+      * Radio, orientación (mux muy muz), cluster_id, cluster_size y log_frac.
+
+    Cada frame lleva en su línea de comentario: Lattice, pbc, Time y Timestep, y
+    `Properties=species:S:1:pos:R:3:radius:R:1:color:R:3:...`. `frame_stride=1` exporta
+    todos los frames (el xyz no guarda fps: se fijan al reproducir).
+    """
+    import io
+
+    import matplotlib
+
+    sim = (
+        load_simulation(sim_or_path)
+        if isinstance(sim_or_path, (str, Path))
+        else sim_or_path
+    )
+    out_path = Path(xyz_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    traj_r = sim["r"][::frame_stride]
+    times = sim["times"][::frame_stride]
+    L = float(sim["L"])
+    a = float(sim["a"])
+    dt = float(sim["dt"])
+    N = int(sim["N"])
+    dim = int(sim["dim"])
+    cutoff = 2.0 * a * float(cutoff_factor)
+    Lz = 2.0 * a if dim == 2 else L
+    pbc = "T T F" if dim == 2 else "T T T"
+
+    if dim == 2:
+        traj_theta = sim["theta"][::frame_stride]
+    else:
+        traj_nu = sim["nu"][::frame_stride]
+
+    cmap = matplotlib.colormaps["jet"]
+    gray = np.array([0.6, 0.6, 0.6])
+    zeros = np.zeros(N)
+    radii = np.full(N, a)
+    fmt = "%s %.5f %.5f %.5f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %d %d %.5f"
+
+    border_txt = ""
+    n_border = 0
+    if box_dashes:
+        line_radius = max(0.08, 0.0025 * L)
+        bpts = _box_dash_points(L, dim, line_radius)
+        n_border = bpts.shape[0]
+        buf = io.StringIO()
+        for p in bpts:
+            buf.write(
+                f"B {p[0]:.5f} {p[1]:.5f} {p[2]:.5f} {line_radius:.4f} "
+                f"0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 -1 0 -4.00000\n"
+            )
+        border_txt = buf.getvalue()
+
+    props = (
+        "species:S:1:pos:R:3:radius:R:1:color:R:3:"
+        "mux:R:1:muy:R:1:muz:R:1:cluster_id:I:1:cluster_size:I:1:log_frac:R:1"
+    )
+    lattice = f'"{L:.6f} 0.0 0.0 0.0 {L:.6f} 0.0 0.0 0.0 {Lz:.6f}"'
+
+    with out_path.open("w", encoding="utf-8") as fh:
+        for f_idx in range(traj_r.shape[0]):
+            pos = traj_r[f_idx]
+            labels, _, p_sizes = find_clusters(pos, L=L, cutoff=cutoff)
+            log_frac = np.log10(p_sizes.astype(np.float64) / N)
+
+            rgb = cmap((log_frac - log_min) / (log_max - log_min))[:, :3]
+            rgb[p_sizes == 1] = gray
+
+            if dim == 2:
+                x, y, z = pos[:, 0], pos[:, 1], zeros
+                mux, muy, muz = np.cos(traj_theta[f_idx]), np.sin(traj_theta[f_idx]), zeros
+            else:
+                x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+                mux, muy, muz = traj_nu[f_idx, :, 0], traj_nu[f_idx, :, 1], traj_nu[f_idx, :, 2]
+
+            t_val = float(times[f_idx])
+            fh.write(f"{N + n_border}\n")
+            fh.write(
+                f"Lattice={lattice} Properties={props} pbc=\"{pbc}\" "
+                f"Time={t_val:.4f} Timestep={int(round(t_val / dt))}\n"
+            )
+            for i in range(N):
+                fh.write(
+                    fmt
+                    % ("C", x[i], y[i], z[i], radii[i], rgb[i, 0], rgb[i, 1], rgb[i, 2],
+                       mux[i], muy[i], muz[i], labels[i], p_sizes[i], log_frac[i])
+                    + "\n"
+                )
+            if n_border:
+                fh.write(border_txt)
+
+    return out_path
+
+
+# =====================================================================
 # Pipeline y viewport de OVITO
 # =====================================================================
 
@@ -364,18 +558,13 @@ def render_animation(
     dim: int = 2,
     fps: int = 15,
     size: int = 900,
-    renderer: str = "tachyon",
+    renderer: str = "opengl",
     log_min: float = -4.0,
     log_max: float = 0.0,
     show_overlays: bool = True,
     info_text: Optional[str] = None,
+    fallback_cpu: bool = False,
 ) -> Path:
-    """
-    Renderiza todos los frames de `dump_path` en un video MP4 usando OVITO.
-    `size` es el alto en píxeles (el ancho es ASPECT*size). `info_text` se dibuja en
-    la esquina superior izquierda (N, phi, integrador...).
-    Si falla el codificador integrado, renderiza PNGs y usa ffmpeg si existe.
-    """
     out_path = Path(out_mp4)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -404,11 +593,31 @@ def render_animation(
             )
             print(f"  -> {out_path}")
         except Exception as exc:
-            print(f"  Falló la codificación MP4 de OVITO ({exc}).")
-            print("  Renderizando PNGs y codificando con ffmpeg...")
             fdir = out_path.with_name(f"{out_path.stem}_frames")
             fdir.mkdir(parents=True, exist_ok=True)
-            for fr in range(nframes):
+
+            # Verificar si el fallo es del códec MP4 o del contexto OpenGL/GPU
+            try:
+                vp.render_image(
+                    filename=str(fdir / "f00000.png"),
+                    size=res,
+                    frame=0,
+                    renderer=rend,
+                    background=(1.0, 1.0, 1.0),
+                )
+                print(f"  GPU OK, pero falló el códec MP4 de OVITO ({exc}). Renderizando PNGs + ffmpeg...")
+                start_fr = 1
+            except Exception as gl_exc:
+                if not fallback_cpu:
+                    raise RuntimeError(
+                        f"OpenGL/GPU no disponible en este entorno ({gl_exc}). "
+                        "Si estás en Linux sin monitor, lanza Jupyter con: xvfb-run -a jupyter lab"
+                    ) from gl_exc
+                print(f"  OpenGL falló ({gl_exc}); cambiando a Tachyon (CPU)...")
+                rend = _get_renderer("tachyon", dim=dim)
+                start_fr = 0
+
+            for fr in range(start_fr, nframes):
                 vp.render_image(
                     filename=str(fdir / f"f{fr:05d}.png"),
                     size=res,
@@ -416,23 +625,20 @@ def render_animation(
                     renderer=rend,
                     background=(1.0, 1.0, 1.0),
                 )
+
             if shutil.which("ffmpeg"):
                 subprocess.run(
                     [
-                        "ffmpeg",
-                        "-y",
-                        "-framerate",
-                        str(fps),
-                        "-i",
-                        str(fdir / "f%05d.png"),
-                        "-c:v",
-                        "libx264",
-                        "-pix_fmt",
-                        "yuv420p",
+                        "ffmpeg", "-y",
+                        "-framerate", str(fps),
+                        "-i", str(fdir / "f%05d.png"),
+                        "-c:v", "libx264",
+                        "-pix_fmt", "yuv420p",
                         str(out_path),
                     ],
                     check=True,
                 )
+                shutil.rmtree(fdir, ignore_errors=True)
                 print(f"  -> {out_path}")
             else:
                 print(f"  ffmpeg no está instalado: los PNG quedaron en {fdir}/")
@@ -538,6 +744,10 @@ def export_and_render(
     export_only: bool = False,
     max_frames: Optional[int] = None,
     center: bool = False,
+    also_xyz: bool = False,
+    subframes: int = 1,
+    t_range: Optional[tuple[float, float]] = None,
+    keep_dump: bool = True,
 ) -> tuple[Path, Optional[Path]]:
     """
     Atajo de un paso: toma un .npz de md.py, genera el .dump con cúmulos y
@@ -545,24 +755,39 @@ def export_and_render(
 
     - max_frames: si se indica, aumenta el stride para que el video tenga <= max_frames frames.
     - center: centra la trayectoria en el cúmulo más grande final (sufijo `_centered`).
+    - also_xyz: además escribe un .xyz con colores (mismos frames que el video).
+    - subframes: k>1 inserta k-1 frames interpolados entre cada par (video más fluido).
+    - t_range: (t0, t1) renderiza solo esa ventana de tiempo simulado.
+    - keep_dump: False borra el .dump (pesa cientos de MB o GB) tras renderizar el video.
     El video incluye N, phi, integrador y dimensión en la esquina superior izquierda.
     """
     npz = Path(npz_path)
     sim = load_simulation(npz)
     target_dir = Path(out_dir) if out_dir is not None else npz.parent
-    suffix = "_centered" if center else ""
+    suffix = ("_centered" if center else "") + (f"_x{int(subframes)}" if int(subframes) > 1 else "") + ("_win" if t_range is not None else "")
     dump_file = target_dir / f"{npz.stem}{suffix}.dump"
+
+    if t_range is not None:
+        sim = slice_time(sim, t_range)
+
+    if center:
+        sim = center_trajectory_on_final_cluster(sim, cutoff_factor=max(cutoff_factor, 1.02))
+
+    if int(subframes) > 1:
+        sim = interpolate_trajectory(sim, int(subframes))
 
     stride = int(frame_stride)
     if max_frames is not None:
         n_frames = sim["r"].shape[0]
         stride = max(stride, int(np.ceil(n_frames / max_frames)))
 
-    if center:
-        sim = center_trajectory_on_final_cluster(sim, cutoff_factor=max(cutoff_factor, 1.02))
-
     export_lammps_dump(sim, dump_file, cutoff_factor=cutoff_factor, frame_stride=stride)
     print(f"[EXPORT] -> {dump_file}")
+
+    if also_xyz:
+        xyz_file = export_xyz(sim, target_dir / f"{npz.stem}{suffix}.xyz",
+                              cutoff_factor=cutoff_factor, frame_stride=stride)
+        print(f"[EXPORT] -> {xyz_file}")
 
     if export_only:
         return dump_file, None
@@ -578,6 +803,11 @@ def export_and_render(
         renderer=renderer,
         info_text=_info_label(sim),
     )
+    if not keep_dump:
+        try:
+            dump_file.unlink()
+        except OSError as exc:  # no debe tumbar un video ya renderizado
+            print(f"  No se pudo borrar {dump_file}: {exc}")
     return dump_file, mp4_file
 
 
