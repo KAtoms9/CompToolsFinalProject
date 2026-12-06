@@ -3,13 +3,21 @@
 Exportación a formato LAMMPS dump y renderizado de animaciones/imágenes en OVITO
 para simulaciones 2D y 3D generadas por md.py y analizadas con Clusters.py.
 
+Novedades respecto a la versión anterior:
+  * La caja de simulación se dibuja como líneas a trozos (punteadas). OVITO no dibuja celdas
+    discontinuas de forma nativa, así que se añaden al dump pequeñas esferas (type 2) que
+    forman los segmentos; se colorean de negro en el pipeline y no afectan a la física.
+  * La leyenda de color (log10 de tamaño de cúmulo / N) es vertical y está a la izquierda.
+  * Cada video/imagen muestra N, phi, integrador y dimensión (más el tiempo t).
+
 Uso por terminal:
-  python Ovito.py data/sim_2D_N10000_phi0.700_euler.npz [--fps 15] [--size 900] [--renderer tachyon]
-  python Ovito.py data/sim_2D_N10000_phi0.700_euler.npz --export-only
+  python Ovito.py data/2D_N1000/sim_2D_N1000_phi0.700_euler.npz [--fps 15] [--size 900] [--renderer tachyon]
+  python Ovito.py data/2D_N1000/sim_2D_N1000_phi0.700_euler.npz --export-only
 """
 
 import argparse
-import os
+import io
+import itertools
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,6 +28,56 @@ import numpy as np
 from Clusters import find_clusters
 from md import load_simulation
 
+# Relación ancho/alto de los videos: deja márgenes laterales para la leyenda vertical.
+ASPECT = 1.3
+
+INTEGRATOR_LABELS = {"euler": "Euler-Maruyama", "heun": "Heun (RK2)"}
+
+
+# =====================================================================
+# Caja punteada (esferas pequeñas, type 2)
+# =====================================================================
+
+
+def _box_dash_points(L: float, dim: int, line_radius: float) -> np.ndarray:
+    """
+    Posiciones (M, 3) de las esferas que forman las aristas de la caja como segmentos
+    (trazo = L/40 aprox., hueco = L/80). Cada arista empieza y termina en trazo, de modo que
+    las esquinas quedan cerradas. 2D: 4 aristas en z=0. 3D: 12 aristas.
+    """
+    gap = L / 80.0
+    dash0 = L / 40.0
+    n = max(3, int(round((L + gap) / (dash0 + gap))))
+    dash = (L - (n - 1) * gap) / n
+    step = 0.7 * line_radius
+    npts = max(2, int(np.ceil(dash / step)) + 1)
+
+    s_one = np.concatenate(
+        [np.linspace(k * (dash + gap), k * (dash + gap) + dash, npts) for k in range(n)]
+    )
+
+    pts = []
+    for ax in range(dim):
+        others = [i for i in range(dim) if i != ax]
+        for combo in itertools.product((0.0, L), repeat=dim - 1):
+            p = np.zeros((s_one.size, 3))
+            p[:, ax] = s_one
+            for o, c in zip(others, combo):
+                p[:, o] = c
+            pts.append(p)
+    return np.vstack(pts)
+
+
+def _info_label(sim: dict) -> str:
+    """Texto con los parámetros de la simulación para superponer en el video."""
+    integ = INTEGRATOR_LABELS.get(str(sim["integrator"]), str(sim["integrator"]))
+    return f"N = {int(sim['N'])}   φ = {float(sim['phi']):.3f}   {integ}   ({int(sim['dim'])}D)"
+
+
+# =====================================================================
+# Exportación LAMMPS dump
+# =====================================================================
+
 
 def export_lammps_dump(
     sim_or_path: dict | str | Path,
@@ -27,13 +85,17 @@ def export_lammps_dump(
     analysis: Optional[dict] = None,
     cutoff_factor: float = 1.0,
     frame_stride: int = 1,
+    box_dashes: bool = True,
 ) -> Path:
     """
     Exporta una trayectoria (.npz o dict de md.py) a formato LAMMPS dump (.dump)
     compatible directamente con OVITO.
 
     Columnas exportadas por partícula:
-      id x y z radius mux muy muz cluster_id cluster_size log_frac
+      id type x y z radius mux muy muz cluster_id cluster_size log_frac
+
+    type 1 = disco/esfera real; type 2 = esferas diminutas que dibujan la caja punteada
+    (si `box_dashes=True`).
 
     Si `analysis` viene de `Clusters.analyze_trajectory(..., return_per_particle=True)`,
     reutiliza esos cúmulos sin recalcularlos; si no, los calcula frame a frame con
@@ -72,15 +134,40 @@ def export_lammps_dump(
     )
 
     ids = np.arange(1, N + 1, dtype=np.int32)
+    types = np.ones(N, dtype=np.int32)
     radii = np.full(N, a, dtype=np.float32)
     zeros_z = np.zeros(N, dtype=np.float32)
 
     z_bounds = f"{-a:.6f} {a:.6f}" if dim == 2 else f"0.000000 {L:.6f}"
     pbc_flags = "pp pp ff" if dim == 2 else "pp pp pp"
     header_cols = (
-        "ITEM: ATOMS id x y z radius mux muy muz cluster_id cluster_size log_frac\n"
+        "ITEM: ATOMS id type x y z radius mux muy muz cluster_id cluster_size log_frac\n"
     )
-    fmt = "%d %.5f %.5f %.5f %.4f %.4f %.4f %.4f %d %d %.5f"
+    fmt = "%d %d %.5f %.5f %.5f %.4f %.4f %.4f %.4f %d %d %.5f"
+
+    # Caja punteada: se calcula una sola vez y se reescribe idéntica en cada frame
+    border_txt = ""
+    n_border = 0
+    if box_dashes:
+        line_radius = max(0.08, 0.0025 * L)
+        bpts = _box_dash_points(L, dim, line_radius)
+        n_border = bpts.shape[0]
+        m = n_border
+        btable = np.column_stack(
+            (
+                np.arange(N + 1, N + 1 + m),  # id
+                np.full(m, 2),  # type
+                bpts,  # x y z
+                np.full(m, line_radius),  # radius
+                np.zeros((m, 3)),  # mux muy muz
+                np.full(m, -1),  # cluster_id
+                np.zeros(m),  # cluster_size (0: no cuenta como monómero)
+                np.full(m, -4.0),  # log_frac (se sobrescribe el color en el pipeline)
+            )
+        )
+        buf = io.StringIO()
+        np.savetxt(buf, btable, fmt=fmt)
+        border_txt = buf.getvalue()
 
     with out_path.open("w", encoding="utf-8") as fh:
         for f_idx in range(traj_r.shape[0]):
@@ -109,7 +196,7 @@ def export_lammps_dump(
                 )
 
             fh.write(f"ITEM: TIMESTEP\n{timestep}\n")
-            fh.write(f"ITEM: NUMBER OF ATOMS\n{N}\n")
+            fh.write(f"ITEM: NUMBER OF ATOMS\n{N + n_border}\n")
             fh.write(f"ITEM: BOX BOUNDS {pbc_flags}\n")
             fh.write(f"0.000000 {L:.6f}\n")
             fh.write(f"0.000000 {L:.6f}\n")
@@ -117,11 +204,18 @@ def export_lammps_dump(
             fh.write(header_cols)
 
             table = np.column_stack(
-                (ids, x, y, z, radii, mux, muy, muz, labels, p_sizes, log_frac)
+                (ids, types, x, y, z, radii, mux, muy, muz, labels, p_sizes, log_frac)
             )
             np.savetxt(fh, table, fmt=fmt)
+            if n_border:
+                fh.write(border_txt)
 
     return out_path
+
+
+# =====================================================================
+# Pipeline y viewport de OVITO
+# =====================================================================
 
 
 def _build_ovito_pipeline(
@@ -130,7 +224,6 @@ def _build_ovito_pipeline(
     dim: int = 2,
     log_min: float = -4.0,
     log_max: float = 0.0,
-    show_box: Optional[bool] = None,
 ):
     """Construye el pipeline de OVITO con colores por tamaño de cúmulo y etiqueta t."""
     from ovito.io import import_file
@@ -143,9 +236,9 @@ def _build_ovito_pipeline(
 
     pipe = import_file(str(dump_path))
 
-    # Caja visible en 3D, oculta en 2D por defecto
-    box_vis = (dim == 3) if show_box is None else show_box
-    pipe.source.data.cell.vis.enabled = box_vis
+    # La celda nativa de OVITO solo admite líneas continuas: se oculta y se usa la
+    # caja punteada (type 2) escrita en el dump.
+    pipe.source.data.cell.vis.enabled = False
 
     # 1) Tiempo físico formateado
     def add_time(frame, data):
@@ -164,12 +257,24 @@ def _build_ovito_pipeline(
     )
     pipe.modifiers.append(cc)
 
-    # 3) Monómeros aislados en gris y limpieza de selección
-    pipe.modifiers.append(ExpressionSelectionModifier(expression="cluster_size == 1"))
+    # 3) Monómeros aislados en gris (solo partículas reales, type 1)
+    pipe.modifiers.append(
+        ExpressionSelectionModifier(expression="ParticleType == 1 && cluster_size == 1")
+    )
     pipe.modifiers.append(AssignColorModifier(color=(0.6, 0.6, 0.6)))
     pipe.modifiers.append(ClearSelectionModifier())
 
+    # 4) Esferas de la caja punteada (type 2) en negro
+    pipe.modifiers.append(ExpressionSelectionModifier(expression="ParticleType == 2"))
+    pipe.modifiers.append(AssignColorModifier(color=(0.0, 0.0, 0.0)))
+    pipe.modifiers.append(ClearSelectionModifier())
+
     return pipe, cc
+
+
+def _image_size(size: int) -> tuple[int, int]:
+    """(ancho, alto) en píxeles; `size` es el alto. El ancho extra aloja la leyenda."""
+    return (int(round(ASPECT * size)), int(size))
 
 
 def _build_viewport(
@@ -177,14 +282,20 @@ def _build_viewport(
     cc_modifier,
     dim: int = 2,
     show_overlays: bool = True,
+    info_text: Optional[str] = None,
+    size: int = 900,
 ):
     """Configura la cámara (2D cenital o 3D perspectiva) y los overlays."""
     from ovito.qt_compat import QtCore
     from ovito.vis import ColorLegendOverlay, TextLabelOverlay, Viewport
 
+    Align = QtCore.Qt.AlignmentFlag
+    img_size = _image_size(size)
+
     if dim == 2:
         vp = Viewport(type=Viewport.Type.Top)
-        vp.zoom_all()
+        vp.zoom_all(size=img_size)
+        vp.fov *= 1.15  # pequeño margen para el texto superior
     else:
         vp = Viewport(type=Viewport.Type.Perspective)
         cell = pipe.source.data.cell
@@ -196,27 +307,40 @@ def _build_viewport(
             center[1] - vp.camera_pos[1],
             center[2] - vp.camera_pos[2],
         )
-        vp.zoom_all()
+        vp.zoom_all(size=img_size)
 
     if show_overlays:
+        # Leyenda de color vertical, pegada al borde izquierdo y centrada en vertical
         vp.overlays.append(
             ColorLegendOverlay(
                 modifier=cc_modifier,
-                title="log10( cluster size / N )",
-                alignment=QtCore.Qt.AlignmentFlag.AlignHCenter
-                | QtCore.Qt.AlignmentFlag.AlignBottom,
-                orientation=QtCore.Qt.Orientation.Horizontal,
-                font_size=0.045,
+                title="log10( s / N )",
+                alignment=Align.AlignLeft | Align.AlignVCenter,
+                orientation=QtCore.Qt.Orientation.Vertical,
+                offset_x=0.01,
+                font_size=0.04,
             )
         )
+        # Parámetros de la simulación (arriba a la izquierda)
+        if info_text:
+            vp.overlays.append(
+                TextLabelOverlay(
+                    text=info_text,
+                    alignment=Align.AlignLeft | Align.AlignTop,
+                    offset_x=0.01,
+                    offset_y=-0.01,
+                    font_size=0.035,
+                    text_color=(0.0, 0.0, 0.0),
+                )
+            )
+        # Tiempo (arriba a la derecha)
         vp.overlays.append(
             TextLabelOverlay(
                 text="t = [t_str]",
-                alignment=QtCore.Qt.AlignmentFlag.AlignLeft
-                | QtCore.Qt.AlignmentFlag.AlignTop,
-                offset_x=0.02,
-                offset_y=-0.02,
-                font_size=0.05,
+                alignment=Align.AlignRight | Align.AlignTop,
+                offset_x=-0.01,
+                offset_y=-0.01,
+                font_size=0.04,
                 text_color=(0.0, 0.0, 0.0),
             )
         )
@@ -244,9 +368,12 @@ def render_animation(
     log_min: float = -4.0,
     log_max: float = 0.0,
     show_overlays: bool = True,
+    info_text: Optional[str] = None,
 ) -> Path:
     """
     Renderiza todos los frames de `dump_path` en un video MP4 usando OVITO.
+    `size` es el alto en píxeles (el ancho es ASPECT*size). `info_text` se dibuja en
+    la esquina superior izquierda (N, phi, integrador...).
     Si falla el codificador integrado, renderiza PNGs y usa ffmpeg si existe.
     """
     out_path = Path(out_mp4)
@@ -260,9 +387,11 @@ def render_animation(
 
     pipe.add_to_scene()
     try:
-        vp = _build_viewport(pipe, cc, dim=dim, show_overlays=show_overlays)
+        vp = _build_viewport(
+            pipe, cc, dim=dim, show_overlays=show_overlays, info_text=info_text, size=size
+        )
         rend = _get_renderer(renderer, dim=dim)
-        res = (size, size)
+        res = _image_size(size)
 
         try:
             vp.render_anim(
@@ -324,6 +453,7 @@ def render_snapshot(
     log_min: float = -4.0,
     log_max: float = 0.0,
     show_overlays: bool = True,
+    info_text: Optional[str] = None,
 ) -> Path:
     """
     Renderiza un solo frame en alta resolución (ideal para incluir figuras tipo
@@ -340,11 +470,13 @@ def render_snapshot(
 
     pipe.add_to_scene()
     try:
-        vp = _build_viewport(pipe, cc, dim=dim, show_overlays=show_overlays)
+        vp = _build_viewport(
+            pipe, cc, dim=dim, show_overlays=show_overlays, info_text=info_text, size=size
+        )
         rend = _get_renderer(renderer, dim=dim)
         vp.render_image(
             filename=str(out_path),
-            size=(size, size),
+            size=_image_size(size),
             frame=target_frame,
             renderer=rend,
             background=(1.0, 1.0, 1.0),
@@ -353,6 +485,46 @@ def render_snapshot(
         pipe.remove_from_scene()
 
     return out_path
+
+
+# =====================================================================
+# Centrado en el cúmulo final (video sin saltos del cúmulo grande)
+# =====================================================================
+
+
+def circular_cm(coords: np.ndarray, L: float) -> np.ndarray:
+    """Centro de masa circular en un toro [0, L)^d."""
+    angles = (2.0 * np.pi / L) * coords
+    mean_angle = np.arctan2(
+        np.sin(angles).mean(axis=0),
+        np.cos(angles).mean(axis=0),
+    ) % (2.0 * np.pi)
+    return mean_angle * (L / (2.0 * np.pi))
+
+
+def center_trajectory_on_final_cluster(
+    sim: dict,
+    cutoff_factor: float = 1.02,
+) -> dict:
+    """
+    Devuelve una copia ligera de `sim` con todas las posiciones desplazadas
+    rígidamente (mod L) para que el cúmulo más grande del último frame quede
+    en el centro de la caja. No altera distancias ni física.
+    """
+    L = float(sim["L"])
+    cutoff = 2.0 * float(sim["a"]) * cutoff_factor
+    last_pos = sim["r"][-1]
+
+    # Identificar las partículas del cúmulo más grande en el último frame
+    labels, sizes, _ = find_clusters(last_pos, L=L, cutoff=cutoff)
+    biggest_id = int(np.argmax(sizes))
+    cm = circular_cm(last_pos[labels == biggest_id], L=L)
+
+    # Desplazamiento fijo para todos los frames (video fluido, sin saltos)
+    shift = 0.5 * L - cm
+    sim_centered = dict(sim)
+    sim_centered["r"] = np.mod(sim["r"] + shift, L)
+    return sim_centered
 
 
 def export_and_render(
@@ -364,25 +536,38 @@ def export_and_render(
     size: int = 900,
     renderer: str = "tachyon",
     export_only: bool = False,
+    max_frames: Optional[int] = None,
+    center: bool = False,
 ) -> tuple[Path, Optional[Path]]:
     """
     Atajo de un paso: toma un .npz de md.py, genera el .dump con cúmulos y
     renderiza el .mp4 (salvo que `export_only=True`).
+
+    - max_frames: si se indica, aumenta el stride para que el video tenga <= max_frames frames.
+    - center: centra la trayectoria en el cúmulo más grande final (sufijo `_centered`).
+    El video incluye N, phi, integrador y dimensión en la esquina superior izquierda.
     """
     npz = Path(npz_path)
     sim = load_simulation(npz)
     target_dir = Path(out_dir) if out_dir is not None else npz.parent
-    dump_file = target_dir / f"{npz.stem}.dump"
+    suffix = "_centered" if center else ""
+    dump_file = target_dir / f"{npz.stem}{suffix}.dump"
 
-    export_lammps_dump(
-        sim, dump_file, cutoff_factor=cutoff_factor, frame_stride=frame_stride
-    )
+    stride = int(frame_stride)
+    if max_frames is not None:
+        n_frames = sim["r"].shape[0]
+        stride = max(stride, int(np.ceil(n_frames / max_frames)))
+
+    if center:
+        sim = center_trajectory_on_final_cluster(sim, cutoff_factor=max(cutoff_factor, 1.02))
+
+    export_lammps_dump(sim, dump_file, cutoff_factor=cutoff_factor, frame_stride=stride)
     print(f"[EXPORT] -> {dump_file}")
 
     if export_only:
         return dump_file, None
 
-    mp4_file = target_dir / f"{npz.stem}.mp4"
+    mp4_file = target_dir / f"{npz.stem}{suffix}.mp4"
     render_animation(
         dump_file,
         mp4_file,
@@ -391,6 +576,7 @@ def export_and_render(
         fps=fps,
         size=size,
         renderer=renderer,
+        info_text=_info_label(sim),
     )
     return dump_file, mp4_file
 
@@ -406,9 +592,12 @@ def _cli():
     )
     ap.add_argument("--dt", type=float, default=0.01, help="dt (solo si entras .dump)")
     ap.add_argument("--dim", type=int, choices=[2, 3], default=2, help="dim (solo .dump)")
+    ap.add_argument("--label", type=str, default=None, help="texto de parámetros (solo .dump)")
     ap.add_argument("--stride", type=int, default=1, help="Exportar 1 de cada N frames")
+    ap.add_argument("--max-frames", type=int, default=None, help="Tope de frames del video")
+    ap.add_argument("--center", action="store_true", help="Centrar en el cúmulo final")
     ap.add_argument("--fps", type=int, default=15)
-    ap.add_argument("--size", type=int, default=900)
+    ap.add_argument("--size", type=int, default=900, help="Alto en píxeles")
     ap.add_argument(
         "--renderer",
         choices=["tachyon", "opengl"],
@@ -442,11 +631,14 @@ def _cli():
                     dim=int(sim["dim"]),
                     size=args.size,
                     renderer=args.renderer,
+                    info_text=_info_label(sim),
                 )
             else:
                 export_and_render(
                     p,
                     frame_stride=args.stride,
+                    max_frames=args.max_frames,
+                    center=args.center,
                     fps=args.fps,
                     size=args.size,
                     renderer=args.renderer,
@@ -464,6 +656,7 @@ def _cli():
                     dim=args.dim,
                     size=args.size,
                     renderer=args.renderer,
+                    info_text=args.label,
                 )
             else:
                 render_animation(
@@ -474,42 +667,9 @@ def _cli():
                     fps=args.fps,
                     size=args.size,
                     renderer=args.renderer,
+                    info_text=args.label,
                 )
 
 
 if __name__ == "__main__":
     _cli()
-
-def circular_cm(coords: np.ndarray, L: float) -> np.ndarray:
-    """Centro de masa circular en un toro [0, L)^d."""
-    angles = (2.0 * np.pi / L) * coords
-    mean_angle = np.arctan2(
-        np.sin(angles).mean(axis=0),
-        np.cos(angles).mean(axis=0),
-    ) % (2.0 * np.pi)
-    return mean_angle * (L / (2.0 * np.pi))
-
-
-def center_trajectory_on_final_cluster(
-    sim: dict,
-    cutoff_factor: float = 1.02,
-) -> dict:
-    """
-    Devuelve una copia ligera de `sim` con todas las posiciones desplazadas
-    rígidamente (mod L) para que el cúmulo más grande del último frame quede
-    en el centro de la caja. No altera distancias ni física.
-    """
-    L = float(sim["L"])
-    cutoff = 2.0 * float(sim["a"]) * cutoff_factor
-    last_pos = sim["r"][-1]
-
-    # Identificar las partículas del cúmulo más grande en el último frame
-    labels, sizes, _ = Clusters.find_clusters(last_pos, L=L, cutoff=cutoff)
-    biggest_id = int(np.argmax(sizes))
-    cm = circular_cm(last_pos[labels == biggest_id], L=L)
-
-    # Desplazamiento fijo para todos los frames (video fluido, sin saltos)
-    shift = 0.5 * L - cm
-    sim_centered = dict(sim)
-    sim_centered["r"] = np.mod(sim["r"] + shift, L)
-    return sim_centered
