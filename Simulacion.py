@@ -1,15 +1,3 @@
-#!/usr/bin/env python3
-"""
-Fily & Marchetti, PRL 108, 235702 (2012). Discos blandos autopropulsados sin alineamiento.
-
-Unidades: a = 1, tiempo en unidades de 10/(mu k)  ->  mu*k = 10 (en estas unidades).
-Fuerza:  F_ij = k(2a - r) r_hat  (repulsiva, r < 2a).
-
-Modos:
-  eq2     : Ec. (2). dr/dt = muk*sum(F) + xi(t), xi = ruido OU, <xi xi> = (v0^2/2) exp(-nu_r |t|)
-  eq1     : Ec. (1). dr/dt = v0 n(theta) + muk*sum(F),  dtheta/dt = eta, <eta eta> = 2 nu_r delta
-  thermal : sistema termico equivalente. dr = muk*F dt + sqrt(2 D dt) N(0,1), D = 1 para kBT = k*delta^2 = 0.1
-"""
 import argparse, os
 import numpy as np
 from numba import njit
@@ -73,7 +61,6 @@ def _find(p, i):
 
 @njit(cache=True)
 def cluster_sizes(x, y, L, nc):
-    """Cluster = componente conexa del grafo de solapamiento (r < 2a). Devuelve tamano por particula."""
     N = x.shape[0]
     head, nxt = build_cells(x, y, L, nc)
     p = np.arange(N)
@@ -109,7 +96,6 @@ def cluster_sizes(x, y, L, nc):
 
 @njit(cache=True)
 def relax(x, y, L, nc, muk, nsteps):
-    """Elimina solapamientos grandes de la condicion inicial aleatoria (pasos acotados, sin ruido)."""
     N = x.shape[0]
     fx = np.zeros(N)
     fy = np.zeros(N)

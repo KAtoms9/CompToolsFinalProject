@@ -1,20 +1,3 @@
-#!/usr/bin/env python3
-"""
-Exportación a formato LAMMPS dump y renderizado de animaciones/imágenes en OVITO
-para simulaciones 2D y 3D generadas por md.py y analizadas con Clusters.py.
-
-Novedades respecto a la versión anterior:
-  * La caja de simulación se dibuja como líneas a trozos (punteadas). OVITO no dibuja celdas
-    discontinuas de forma nativa, así que se añaden al dump pequeñas esferas (type 2) que
-    forman los segmentos; se colorean de negro en el pipeline y no afectan a la física.
-  * La leyenda de color (log10 de tamaño de cúmulo / N) es vertical y está a la izquierda.
-  * Cada video/imagen muestra N, phi, integrador y dimensión (más el tiempo t).
-
-Uso por terminal:
-  python Ovito.py data/2D_N1000/sim_2D_N1000_phi0.700_euler.npz [--fps 15] [--size 900] [--renderer tachyon]
-  python Ovito.py data/2D_N1000/sim_2D_N1000_phi0.700_euler.npz --export-only
-"""
-
 import argparse
 import io
 import itertools
@@ -33,18 +16,9 @@ ASPECT = 1.3
 
 INTEGRATOR_LABELS = {"euler": "Euler-Maruyama", "heun": "Heun (RK2)"}
 
-
-# =====================================================================
 # Caja punteada (esferas pequeñas, type 2)
-# =====================================================================
-
 
 def _box_dash_points(L: float, dim: int, line_radius: float) -> np.ndarray:
-    """
-    Posiciones (M, 3) de las esferas que forman las aristas de la caja como segmentos
-    (trazo = L/40 aprox., hueco = L/80). Cada arista empieza y termina en trazo, de modo que
-    las esquinas quedan cerradas. 2D: 4 aristas en z=0. 3D: 12 aristas.
-    """
     gap = L / 80.0
     dash0 = L / 40.0
     n = max(3, int(round((L + gap) / (dash0 + gap))))
@@ -69,14 +43,13 @@ def _box_dash_points(L: float, dim: int, line_radius: float) -> np.ndarray:
 
 
 def _info_label(sim: dict) -> str:
-    """Texto con los parámetros de la simulación para superponer en el video."""
     integ = INTEGRATOR_LABELS.get(str(sim["integrator"]), str(sim["integrator"]))
     return f"N = {int(sim['N'])}   φ = {float(sim['phi']):.3f}   {integ}   ({int(sim['dim'])}D)"
 
 
-# =====================================================================
-# Exportación LAMMPS dump
-# =====================================================================
+
+# Exportación dump
+
 
 
 def export_lammps_dump(
@@ -87,20 +60,6 @@ def export_lammps_dump(
     frame_stride: int = 1,
     box_dashes: bool = True,
 ) -> Path:
-    """
-    Exporta una trayectoria (.npz o dict de md.py) a formato LAMMPS dump (.dump)
-    compatible directamente con OVITO.
-
-    Columnas exportadas por partícula:
-      id type x y z radius mux muy muz cluster_id cluster_size log_frac
-
-    type 1 = disco/esfera real; type 2 = esferas diminutas que dibujan la caja punteada
-    (si `box_dashes=True`).
-
-    Si `analysis` viene de `Clusters.analyze_trajectory(..., return_per_particle=True)`,
-    reutiliza esos cúmulos sin recalcularlos; si no, los calcula frame a frame con
-    `Clusters.find_clusters`.
-    """
     sim = (
         load_simulation(sim_or_path)
         if isinstance(sim_or_path, (str, Path))
@@ -212,14 +171,9 @@ def export_lammps_dump(
 
     return out_path
 
-
-# =====================================================================
 # Suavizado de videos: frames intermedios y ventana de tiempo
-# =====================================================================
-
 
 def slice_time(sim: dict, t_range: tuple[float, float]) -> dict:
-    """Recorta la trayectoria a los frames con t0 <= t <= t1 (reduce costo de render)."""
     t = np.asarray(sim["times"], dtype=np.float64)
     idx = np.where((t >= t_range[0]) & (t <= t_range[1]))[0]
     if idx.size < 2:
@@ -235,15 +189,7 @@ def slice_time(sim: dict, t_range: tuple[float, float]) -> dict:
 
 
 def interpolate_trajectory(sim: dict, subframes: int) -> dict:
-    """
-    Inserta `subframes - 1` frames entre cada par de frames guardados (todos los
-    originales se conservan). Las posiciones se interpolan linealmente usando la
-    imagen mínima periódica, así que una partícula que cruza la caja no "salta".
-    La orientación 2D interpola el ángulo por el camino corto; en 3D se interpola y
-    se renormaliza el vector. Es una aproximación visual (no recalcula la física):
-    es buena aquí porque en 2 unidades de tiempo la dirección apenas cambia
-    (sqrt(2*nu_r*dt) ~ 0.14 rad).
-    """
+
     k = int(subframes)
     if k <= 1:
         return sim
@@ -290,11 +236,7 @@ def interpolate_trajectory(sim: dict, subframes: int) -> dict:
         out["nu"] = o_out
     return out
 
-
-# =====================================================================
 # Exportación a extended XYZ (mismos colores y datos que el dump)
-# =====================================================================
-
 
 def export_xyz(
     sim_or_path: dict | str | Path,
@@ -305,21 +247,8 @@ def export_xyz(
     log_min: float = -4.0,
     log_max: float = 0.0,
 ) -> Path:
-    """
-    Exporta la trayectoria a *extended XYZ* (lo leen OVITO, ASE, VMD con plugin, etc.)
-    con el mismo aspecto que los videos:
 
-      * Color RGB por partícula = jet(log10(s/N)) en [log_min, log_max] (como la Fig. 1).
-      * Monómeros aislados (cluster_size == 1) en gris (0.6, 0.6, 0.6).
-      * Caja punteada como esferas diminutas (especie "B") en negro.
-      * Radio, orientación (mux muy muz), cluster_id, cluster_size y log_frac.
-
-    Cada frame lleva en su línea de comentario: Lattice, pbc, Time y Timestep, y
-    `Properties=species:S:1:pos:R:3:radius:R:1:color:R:3:...`. `frame_stride=1` exporta
-    todos los frames (el xyz no guarda fps: se fijan al reproducir).
-    """
     import io
-
     import matplotlib
 
     sim = (
@@ -406,10 +335,7 @@ def export_xyz(
 
     return out_path
 
-
-# =====================================================================
 # Pipeline y viewport de OVITO
-# =====================================================================
 
 
 def _build_ovito_pipeline(
@@ -419,7 +345,6 @@ def _build_ovito_pipeline(
     log_min: float = -4.0,
     log_max: float = 0.0,
 ):
-    """Construye el pipeline de OVITO con colores por tamaño de cúmulo y etiqueta t."""
     from ovito.io import import_file
     from ovito.modifiers import (
         AssignColorModifier,
@@ -467,7 +392,6 @@ def _build_ovito_pipeline(
 
 
 def _image_size(size: int) -> tuple[int, int]:
-    """(ancho, alto) en píxeles; `size` es el alto. El ancho extra aloja la leyenda."""
     return (int(round(ASPECT * size)), int(size))
 
 
@@ -479,7 +403,6 @@ def _build_viewport(
     info_text: Optional[str] = None,
     size: int = 900,
 ):
-    """Configura la cámara (2D cenital o 3D perspectiva) y los overlays."""
     from ovito.qt_compat import QtCore
     from ovito.vis import ColorLegendOverlay, TextLabelOverlay, Viewport
 
@@ -661,10 +584,6 @@ def render_snapshot(
     show_overlays: bool = True,
     info_text: Optional[str] = None,
 ) -> Path:
-    """
-    Renderiza un solo frame en alta resolución (ideal para incluir figuras tipo
-    Fig. 1 en el informe o en Final.ipynb). `frame=-1` toma el último snapshot.
-    """
     out_path = Path(out_png)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -692,11 +611,7 @@ def render_snapshot(
 
     return out_path
 
-
-# =====================================================================
 # Centrado en el cúmulo final (video sin saltos del cúmulo grande)
-# =====================================================================
-
 
 def circular_cm(coords: np.ndarray, L: float) -> np.ndarray:
     """Centro de masa circular en un toro [0, L)^d."""
@@ -712,11 +627,6 @@ def center_trajectory_on_final_cluster(
     sim: dict,
     cutoff_factor: float = 1.02,
 ) -> dict:
-    """
-    Devuelve una copia ligera de `sim` con todas las posiciones desplazadas
-    rígidamente (mod L) para que el cúmulo más grande del último frame quede
-    en el centro de la caja. No altera distancias ni física.
-    """
     L = float(sim["L"])
     cutoff = 2.0 * float(sim["a"]) * cutoff_factor
     last_pos = sim["r"][-1]
@@ -749,18 +659,6 @@ def export_and_render(
     t_range: Optional[tuple[float, float]] = None,
     keep_dump: bool = True,
 ) -> tuple[Path, Optional[Path]]:
-    """
-    Atajo de un paso: toma un .npz de md.py, genera el .dump con cúmulos y
-    renderiza el .mp4 (salvo que `export_only=True`).
-
-    - max_frames: si se indica, aumenta el stride para que el video tenga <= max_frames frames.
-    - center: centra la trayectoria en el cúmulo más grande final (sufijo `_centered`).
-    - also_xyz: además escribe un .xyz con colores (mismos frames que el video).
-    - subframes: k>1 inserta k-1 frames interpolados entre cada par (video más fluido).
-    - t_range: (t0, t1) renderiza solo esa ventana de tiempo simulado.
-    - keep_dump: False borra el .dump (pesa cientos de MB o GB) tras renderizar el video.
-    El video incluye N, phi, integrador y dimensión en la esquina superior izquierda.
-    """
     npz = Path(npz_path)
     sim = load_simulation(npz)
     target_dir = Path(out_dir) if out_dir is not None else npz.parent

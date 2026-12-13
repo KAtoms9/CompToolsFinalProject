@@ -1,8 +1,3 @@
-"""
-Integradores estocásticos sobreamortiguados (Euler-Maruyama y Heun / RK2)
-compilados con Numba para partículas autopropulsadas en 2D y 3D.
-"""
-
 import numpy as np
 from numba import njit
 
@@ -11,13 +6,11 @@ from Collider import compute_forces_2d, compute_forces_3d
 
 @njit
 def seed_numba(seed: int) -> None:
-    """Fija la semilla del generador aleatorio interno de Numba."""
     np.random.seed(seed)
 
 
 @njit
 def _wrap(val: float, period: float) -> float:
-    """Envuelve un escalar estrictamente en [0, period)."""
     res = val % period
     if res >= period:
         res -= period
@@ -28,10 +21,6 @@ def _wrap(val: float, period: float) -> float:
 
 @njit
 def _rotate_unit_3d(nu: np.ndarray, i: int, sigma_rot: float) -> None:
-    """
-    Aplica difusión rotacional isotrópica sobre la esfera S^2 para la partícula i
-    proyectando ruido gaussiano en el plano tangente y renormalizando.
-    """
     ux, uy, uz = nu[i, 0], nu[i, 1], nu[i, 2]
 
     gx = np.random.normal(0.0, 1.0)
@@ -54,9 +43,9 @@ def _rotate_unit_3d(nu: np.ndarray, i: int, sigma_rot: float) -> None:
     nu[i, 2] = nz * inv_norm
 
 
-# =====================================================================
+
 # Núcleos @njit: Euler-Maruyama (2D y 3D)
-# =====================================================================
+
 
 
 @njit
@@ -150,9 +139,9 @@ def _euler_advance_3d(
                 _rotate_unit_3d(nu, i, sigma_rot)
 
 
-# =====================================================================
-# Núcleos @njit: Heun / RK2 estocástico (2D y 3D)
-# =====================================================================
+
+# Núcleos @njit: Heun / RK2  (2D y 3D)
+
 
 
 @njit
@@ -301,22 +290,16 @@ def _heun_advance_3d(
             r[i, 1] = _wrap(r[i, 1] + dy, L)
             r[i, 2] = _wrap(r[i, 2] + dz, L)
 
-
-# =====================================================================
 # Clases de interfaz modular para md.py
-# =====================================================================
 
 
 class EulerMaruyama:
-    """Integrador de Euler-Maruyama para dinámica sobreamortiguada."""
-
     name = "euler"
 
     def __init__(self, bodies, dt: float = 0.01):
         self.dt = float(dt)
 
     def advance(self, bodies, collider, n_steps: int = 1) -> None:
-        """Avanza el sistema `n_steps` pasos compilados sin volver a Python."""
         if bodies.dim == 2:
             _euler_advance_2d(
                 bodies.r,
@@ -355,18 +338,11 @@ class EulerMaruyama:
             )
 
     def step(self, bodies, collider) -> None:
-        """Avanza un solo paso de tiempo."""
         self.advance(bodies, collider, n_steps=1)
 
 
 class Heun:
-    """
-    Integrador predictor-corrector de Heun (RK2 estocástico).
-    Preasigna sus arreglos auxiliares una sola vez para evitar reservas por paso.
-    """
-
     name = "heun"
-
     def __init__(self, bodies, dt: float = 0.01):
         self.dt = float(dt)
         self._r_pred = np.empty_like(bodies.r)
@@ -374,7 +350,7 @@ class Heun:
         self._noise_r = np.empty_like(bodies.r)
 
     def advance(self, bodies, collider, n_steps: int = 1) -> None:
-        """Avanza el sistema `n_steps` pasos compilados sin volver a Python."""
+
         if bodies.dim == 2:
             _heun_advance_2d(
                 bodies.r,
@@ -419,12 +395,10 @@ class Heun:
             )
 
     def step(self, bodies, collider) -> None:
-        """Avanza un solo paso de tiempo."""
         self.advance(bodies, collider, n_steps=1)
 
 
 def get_integrator(name: str, bodies, dt: float = 0.01):
-    """Fábrica para seleccionar el integrador por nombre ('euler' o 'heun')."""
     key = name.strip().lower()
     if key in ("euler", "euler_maruyama", "em"):
         return EulerMaruyama(bodies, dt=dt)

@@ -1,8 +1,3 @@
-"""
-Cálculo de fuerzas de interacción repulsiva en O(N) mediante Cell Lists
-compiladas en Numba y aplicación de ligaduras de frontera (PBC) en 2D y 3D.
-"""
-
 import numpy as np
 from numba import njit
 
@@ -39,7 +34,6 @@ _OFFSETS_3D = np.array(
 
 @njit
 def apply_pbc(r: np.ndarray, L: float) -> None:
-    """Aplica condiciones periódicas de frontera en [0, L) in-place (2D o 3D)."""
     N = r.shape[0]
     dim = r.shape[1]
     for i in range(N):
@@ -54,7 +48,6 @@ def apply_pbc(r: np.ndarray, L: float) -> None:
 def _compute_forces_naive_2d(
     r: np.ndarray, forces: np.ndarray, L: float, k: float, a: float
 ) -> None:
-    """Respaldo O(N^2) en 2D para cajas demasiado pequeñas (M < 3 celdas por lado)."""
     N = r.shape[0]
     forces[:, :] = 0.0
     r_cut = 2.0 * a
@@ -92,7 +85,6 @@ def _compute_forces_naive_2d(
 def _compute_forces_naive_3d(
     r: np.ndarray, forces: np.ndarray, L: float, k: float, a: float
 ) -> None:
-    """Respaldo O(N^2) en 3D para cajas demasiado pequeñas (M < 3 celdas por lado)."""
     N = r.shape[0]
     forces[:, :] = 0.0
     r_cut = 2.0 * a
@@ -145,10 +137,6 @@ def compute_forces_2d(
     a: float,
     M: int,
 ) -> None:
-    """
-    Calcula fuerzas repulsivas F_ij = -k*(2a - r_ij)*r_hat_ij en 2D
-    escribiendo directamente sobre `forces` usando Cell Lists con media capa.
-    """
     if M < 3:
         _compute_forces_naive_2d(r, forces, L, k, a)
         return
@@ -259,10 +247,6 @@ def compute_forces_3d(
     a: float,
     M: int,
 ) -> None:
-    """
-    Calcula fuerzas repulsivas F_ij = -k*(2a - r_ij)*r_hat_ij en 3D
-    escribiendo directamente sobre `forces` usando Cell Lists con media capa.
-    """
     if M < 3:
         _compute_forces_naive_3d(r, forces, L, k, a)
         return
@@ -383,11 +367,6 @@ def compute_forces_3d(
 
 
 class Collider:
-    """
-    Gestiona las fuerzas de repulsión y las ligaduras periódicas de un sistema
-    ActiveBodies, preasignando la memoria de la Cell List una sola vez.
-    """
-
     def __init__(self, bodies, k: float = 1.0):
         self.k = float(k)
         self.a = bodies.a
@@ -402,7 +381,6 @@ class Collider:
         self.lscl = np.full(bodies.N, -1, dtype=np.int64)
 
     def compute_forces(self, bodies) -> None:
-        """Actualiza bodies.forces in-place."""
         if self.dim == 2:
             compute_forces_2d(
                 bodies.r, bodies.forces, self.head, self.lscl, self.L, self.k, self.a, self.M
@@ -413,5 +391,4 @@ class Collider:
             )
 
     def apply_boundaries(self, bodies) -> None:
-        """Aplica condiciones periódicas de frontera sobre bodies.r in-place."""
         apply_pbc(bodies.r, self.L)

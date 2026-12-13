@@ -1,9 +1,3 @@
-"""
-Orquestador de la simulación de dinámica sobreamortiguada (2D y 3D).
-Gestiona relajación inicial, muestreo de trayectorias, guardado en .npz,
-exportación en vivo mediante callbacks (para Ovito.py) y barridos en paralelo.
-"""
-
 import multiprocessing as mp
 import os
 import time
@@ -23,10 +17,6 @@ def relax_system(
     relax_steps: int = 300,
     dt_relax: float = 0.005,
 ) -> None:
-    """
-    Ejecuta pasos cortos pasivos (v0 = 0, sin ruido) para eliminar solapamientos
-    iniciales fuertes antes de activar la autopropulsión.
-    """
     if relax_steps <= 0:
         return
 
@@ -44,9 +34,6 @@ def relax_system(
 
 
 def save_simulation(path: str | Path, result: dict, compress: bool = False) -> Path:
-    """
-    Guarda el diccionario de resultados en un archivo .npz sin requerir pickle al leer.
-    """
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -59,7 +46,6 @@ def save_simulation(path: str | Path, result: dict, compress: bool = False) -> P
 
 
 def load_simulation(path: str | Path) -> dict:
-    """Carga un archivo .npz generado por md.py y restaura los metadatos escalares."""
     scalar_keys = {
         "N",
         "dim",
@@ -110,17 +96,6 @@ def run_simulation(
     on_snapshot: Optional[Callable[[int, float, ActiveBodies], None]] = None,
     verbose: bool = True,
 ) -> dict:
-    """
-    Ejecuta una simulación completa de partículas autopropulsadas.
-
-    Parámetros relevantes para memoria y OVITO:
-    - save_dtype: np.float32 ahorra 50% de RAM y disco en corridas de N=10^5
-      (la integración interna siempre corre en float64).
-    - on_snapshot: callback opcional `fn(step, t, bodies)` que se ejecuta en cada
-      muestreo (útil para escribir frames en vivo hacia Ovito.py sin acumular RAM).
-    - return_traj: si es False junto con save_path, libera la trayectoria tras
-      guardarla (recomendado en barridos paralelos grandes).
-    """
     bodies = ActiveBodies(
         N=N,
         phi=phi,
@@ -245,14 +220,9 @@ def run_simulation(
     result["elapsed_sec"] = elapsed_total
     return result
 
-
-# =====================================================================
 # Barridos en paralelo (seguro para Slackware + Numba usando 'spawn')
-# =====================================================================
-
 
 def _sweep_worker(kwargs: dict) -> dict:
-    """Worker de nivel superior (picklable por 'spawn') para correr una densidad."""
     os.environ["OMP_NUM_THREADS"] = "1"
     return run_simulation(**kwargs)
 
@@ -264,11 +234,6 @@ def run_phi_sweep(
     base_seed: int = 42,
     **sim_kwargs,
 ) -> list[dict]:
-    """
-    Lanza en paralelo un barrido de fracciones de empaquetamiento `phis`.
-    Guarda cada corrida como un .npz independiente en `out_dir` y devuelve
-    la lista de rutas y metadatos (sin saturar la RAM devolviendo trayectorias).
-    """
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 

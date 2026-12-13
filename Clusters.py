@@ -1,8 +1,3 @@
-"""
-Detección y análisis estadístico de cúmulos en 2D y 3D con condiciones
-periódicas de frontera usando SciPy (cKDTree + connected_components).
-"""
-
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -15,11 +10,6 @@ from md import load_simulation
 
 
 def _wrap_for_kdtree(r: np.ndarray, L: float) -> np.ndarray:
-    """
-    Convierte posiciones a float64 y las garantiza estrictamente en [0, L).
-    Evita errores de frontera en cKDTree(boxsize=L) cuando la trayectoria se
-    guardó en float32 y un valor cercano a L se redondea exactamente a L.
-    """
     r64 = np.mod(np.asarray(r, dtype=np.float64), float(L))
     r64[r64 >= L] = 0.0
     return r64
@@ -31,19 +21,6 @@ def find_clusters(
     cutoff: float,
     sort_by_size: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Identifica todos los cúmulos conectados en un snapshot (2D o 3D).
-
-    Dos partículas pertenecen al mismo cúmulo si su distancia mínima periódica
-    satisface r_ij <= cutoff (típicamente 2*a para contacto/solapamiento).
-
-    Retorna:
-    - labels: (N,) int32, ID del cúmulo al que pertenece cada partícula.
-              Si sort_by_size=True, el ID 0 es siempre el cúmulo más grande.
-    - cluster_sizes: (n_clusters,) int32, tamaño de cada cúmulo único.
-    - particle_cluster_sizes: (N,) int32, tamaño del cúmulo de cada partícula
-                              (listo para colorear en OVITO).
-    """
     r_wrapped = _wrap_for_kdtree(r, L)
     N = r_wrapped.shape[0]
 
@@ -83,15 +60,6 @@ def frame_observables(
     N: int,
     min_cluster_size: int = 10,
 ) -> dict:
-    """
-    Calcula observables escalares de agregación para un snapshot:
-    - largest_size: tamaño del cúmulo más grande S_max.
-    - largest_fraction: fracción de partículas en el cúmulo más grande (S_max / N).
-    - n_clusters: número total de cúmulos (incluyendo monómeros).
-    - mean_size: tamaño medio por cúmulo <s> = N / n_clusters.
-    - weighted_mean_size: tamaño medio pesado por partícula <s^2>/<s> = sum(s^2) / N.
-    - clustered_fraction: fracción de partículas en cúmulos de tamaño >= min_cluster_size.
-    """
     s = cluster_sizes.astype(np.int64, copy=False)
     largest = int(s.max()) if s.size > 0 else 0
     clustered = int(s[s >= min_cluster_size].sum()) if s.size > 0 else 0
@@ -113,18 +81,6 @@ def analyze_trajectory(
     return_per_particle: bool = False,
     frame_stride: int = 1,
 ) -> dict:
-    """
-    Analiza la evolución temporal de cúmulos a lo largo de una simulación.
-
-    Parámetros:
-    - sim_or_path: diccionario retornado por md.run_simulation() o ruta a un .npz.
-    - cutoff_factor: multiplicador sobre el diámetro 2*a (1.0 = solapamiento estricto;
-                     ej. 1.02 si quieren incluir contactos rasantes).
-    - min_cluster_size: umbral mínimo para `clustered_fraction`.
-    - return_per_particle: si es True, incluye `labels` y `particle_cluster_sizes`
-                           de forma (n_frames, N) para pasarlos directo a Ovito.py.
-    - frame_stride: analiza 1 de cada `frame_stride` snapshots.
-    """
     sim = (
         load_simulation(sim_or_path)
         if isinstance(sim_or_path, (str, Path))
@@ -198,16 +154,6 @@ def compute_csd(
     start_frac: float = 0.5,
     log_bins: Optional[int] = None,
 ) -> dict:
-    """
-    Calcula la distribución de tamaños de cúmulo (CSD) promediada en estado
-    estacionario (por defecto usando la segunda mitad de la trayectoria).
-
-    Retorna:
-    - s: tamaños de cúmulo (o centros geométricos de bin si `log_bins` no es None).
-    - p_cluster: probabilidad P(s) de que un cúmulo elegido al azar tenga tamaño s.
-    - p_particle: fracción de partículas en cúmulos de tamaño s, s*P(s)/<s>.
-    - counts: conteo acumulado de cúmulos en cada tamaño o bin.
-    """
     frames = analysis["cluster_sizes_per_frame"]
     start_idx = int(len(frames) * start_frac)
     steady_frames = frames[start_idx:]
@@ -261,10 +207,6 @@ def analyze_phi_sweep(
     min_cluster_size: int = 10,
     steady_start_frac: float = 0.5,
 ) -> dict:
-    """
-    Resume un barrido de densidades (.npz generados por md.run_phi_sweep)
-    calculando medias y desviaciones estándar en estado estacionario para cada phi.
-    """
     rows = []
     for path in npz_paths:
         res = analyze_trajectory(

@@ -1,16 +1,7 @@
-"""
-Definición de los cuerpos, geometría de la caja y estado inicial
-para partículas autopropulsadas en 2D y 3D.
-"""
-
 import numpy as np
 
 
 def compute_box_length(N: int, phi: float, a: float = 1.0, dim: int = 2) -> float:
-    """
-    Calcula el lado L de la caja (cuadrada en 2D o cúbica en 3D) a partir del
-    número de partículas N, la fracción de empaquetamiento phi y el radio a.
-    """
     if N <= 0:
         raise ValueError("N debe ser un entero positivo.")
     if phi <= 0.0:
@@ -23,15 +14,6 @@ def compute_box_length(N: int, phi: float, a: float = 1.0, dim: int = 2) -> floa
 
 
 class ActiveBodies:
-    """
-    Contenedor del estado físico y parámetros del conjunto de N discos (2D)
-    o esferas (3D) autopropulsados.
-
-    Almacena posiciones, orientaciones y fuerzas como arreglos contiguos
-    float64 para pasarlos directamente a funciones @njit en Collider.py
-    e Integrators.py sin sobrecosto de memoria.
-    """
-
     def __init__(
         self,
         N: int,
@@ -74,7 +56,6 @@ class ActiveBodies:
             self.nu = self._init_unit_vectors_3d(rng)
 
     def _init_positions(self, mode: str, rng: np.random.Generator) -> np.ndarray:
-        """Inicializa posiciones en [0, L)^dim ('random' o 'lattice')."""
         if mode == "random":
             pos = rng.uniform(0.0, self.L, size=(self.N, self.dim))
             return np.ascontiguousarray(pos, dtype=np.float64)
@@ -98,7 +79,6 @@ class ActiveBodies:
         raise ValueError("init_mode debe ser 'random' o 'lattice'.")
 
     def _init_unit_vectors_3d(self, rng: np.random.Generator) -> np.ndarray:
-        """Genera vectores unitarios isotrópicos sobre la esfera S^2."""
         v = rng.standard_normal(size=(self.N, 3))
         norms = np.linalg.norm(v, axis=1, keepdims=True)
         # Evita división por cero si algún vector sale exactamente nulo
@@ -110,10 +90,6 @@ class ActiveBodies:
         return np.ascontiguousarray(v / norms, dtype=np.float64)
 
     def get_orientations(self) -> np.ndarray:
-        """
-        Devuelve los vectores unitarios de propulsión (N, dim).
-        Útil para exportar flechas/direcciones en Ovito.py o graficar.
-        """
         if self.dim == 2:
             return np.column_stack((np.cos(self.theta), np.sin(self.theta)))
         return self.nu

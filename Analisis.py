@@ -1,15 +1,3 @@
-"""
-Análisis complementario para reproducir las figuras de Fily & Marchetti (PRL 108, 235702, 2012):
-
-  * MSD (Fig. 3): desplazamiento cuadrático medio con trayectorias desenvueltas (unwrapped),
-    promedio sobre partículas y orígenes de tiempo, ajuste de caminata aleatoria persistente
-    (PRW) para obtener v_e(phi) y D_e(phi), y la figura con sus dos insets.
-  * Último frame: guardado en un .npz ligero (posiciones, orientaciones, cúmulos) y mapeo con
-    SciPy + Matplotlib (estilo Fig. 1 y mapa de densidad local).
-
-Funciona en 2D y 3D. No modifica ningún otro módulo del proyecto.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -30,7 +18,6 @@ _SCALARS = ("N", "dim", "seed", "L", "phi", "a", "k", "v0", "nu_r", "mu", "D", "
 
 
 def _load(sim_or_path, keys: Optional[Iterable[str]] = None) -> dict:
-    """Carga un .npz de md.py (solo las claves pedidas + escalares) o devuelve el dict tal cual."""
     if isinstance(sim_or_path, dict):
         return sim_or_path
     out = {}
@@ -43,19 +30,10 @@ def _load(sim_or_path, keys: Optional[Iterable[str]] = None) -> dict:
     return out
 
 
-# =====================================================================
 # MSD
-# =====================================================================
 
 
 def unwrap_positions(r: np.ndarray, L: float) -> tuple[np.ndarray, float]:
-    """
-    Reconstruye trayectorias continuas (sin saltos periódicos) a partir de posiciones
-    envueltas en [0, L) usando la imagen mínima entre frames consecutivos.
-
-    Es válido mientras una partícula se mueva menos de L/2 entre dos frames guardados
-    (v0 * dt_frame << L/2). Devuelve (u, paso_max) con u de forma (F, N, dim) en float64.
-    """
     r64 = np.asarray(r, dtype=np.float64)
     d = np.diff(r64, axis=0)
     d -= L * np.rint(d / L)
@@ -73,13 +51,6 @@ def compute_msd(
     origin_stride: int = 1,
     t_origin_min: float = 0.0,
 ) -> dict:
-    """
-    MSD de partícula marcada, <|r(t0+t) - r(t0)|^2>, promediado sobre las N partículas y
-    sobre los orígenes de tiempo t0 >= t_origin_min (cada `origin_stride` frames).
-
-    Los lags son enteros espaciados logarítmicamente (en unidades de frames guardados).
-    También devuelve `msd_t0`: el MSD respecto al primer frame (un solo origen).
-    """
     sim = _load(sim_or_path, keys=("r", "times"))
     L = float(sim["L"])
     times = np.asarray(sim["times"], dtype=np.float64)
@@ -129,18 +100,11 @@ def compute_msd(
 
 
 def prw_msd(t, v_e: float, lam_e: float):
-    """
-    MSD de una caminata aleatoria persistente (válido en 2D y 3D):
-        MSD(t) = (2 v_e^2 / lam_e) * [ t + (exp(-lam_e t) - 1) / lam_e ]
-    con lam_e = (dim-1) * nu_r  (2D: nu_r ; 3D: 2 nu_r). En 2D coincide con
-    4 D_e [t + (e^{-nu t} - 1)/nu],  D_e = v_e^2 / (2 nu)  (paper, Fig. 3).
-    """
     t = np.asarray(t, dtype=np.float64)
     return (2.0 * v_e**2 / lam_e) * (t + np.expm1(-lam_e * t) / lam_e)
 
 
 def fit_prw(t, msd, dim: int, v0: float, nu_r: float) -> dict:
-    """Ajusta (v_e, lam_e) del PRW al MSD (mínimos cuadrados en log-log) y calcula D_e."""
     t = np.asarray(t, dtype=np.float64)
     msd = np.asarray(msd, dtype=np.float64)
     ok = (t > 0) & (msd > 0)
@@ -165,7 +129,6 @@ def msd_sweep(
     origin_stride: int = 1,
     t_origin_min: float = 0.0,
 ) -> list[dict]:
-    """MSD + ajuste PRW para cada .npz de un barrido en phi. Devuelve la lista ordenada por phi."""
     rows = []
     for p in npz_paths:
         res = compute_msd(p, n_lags=n_lags, origin_stride=origin_stride, t_origin_min=t_origin_min)
@@ -185,13 +148,6 @@ def plot_msd(
     show_fit: bool = True,
     figsize=(8.5, 6.0),
 ):
-    """
-    Réplica de la Fig. 3 del paper: MSD vs t en log-log para cada phi, rectas de pendiente 2
-    (balístico, v0^2 t^2) y 1 (difusivo, 2 d D0 t), e insets con D_e(phi)/D0 y v_e(phi)/v0.
-    Sobre v_e/v0 se ajusta v_e = v0 (1 - lambda * phi) usando los phi < phi_c.
-
-    Devuelve (fig, ax, info) con info = {"lambda": ..., "phi_star": 1/(2 lambda)}.
-    """
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap, Normalize
 
@@ -269,17 +225,12 @@ def plot_msd(
     return fig, ax, info
 
 
-# =====================================================================
+
 # Último frame: guardado y mapeo (SciPy + Matplotlib)
-# =====================================================================
+
 
 
 def save_last_frame(sim_or_path, out_path: Optional[str | Path] = None, cutoff_factor: float = 1.02) -> Path:
-    """
-    Guarda el último frame de una simulación en un .npz ligero `<nombre>_last.npz` con:
-    posiciones `r` (float64), orientaciones `orient` (N, dim), cúmulos (labels, tamaño por
-    partícula, log10(s/N)) calculados con SciPy y los metadatos de la simulación.
-    """
     sim = _load(sim_or_path, keys=("r", "times", "theta", "nu"))
     L, a, N, dim = float(sim["L"]), float(sim["a"]), int(sim["N"]), int(sim["dim"])
     r = np.asarray(sim["r"][-1], dtype=np.float64)
@@ -315,7 +266,6 @@ def save_last_frame(sim_or_path, out_path: Optional[str | Path] = None, cutoff_f
 
 
 def load_last_frame(path: str | Path) -> dict:
-    """Carga un `_last.npz` (escalares como tipos de Python)."""
     out = {}
     with np.load(path, allow_pickle=False) as f:
         for key in f.files:
@@ -343,11 +293,6 @@ def plot_last_frame(
     colorbar: bool = True,
     title: Optional[str] = None,
 ):
-    """
-    Mapa del último frame estilo Fig. 1: discos de radio a coloreados por log10(tamaño de
-    cúmulo / N); los discos aislados salen en gris. En 3D dibuja una rebanada central de
-    espesor `slab_width` (por defecto 4a) proyectada sobre el plano xy.
-    """
     import matplotlib.pyplot as plt
     from matplotlib.collections import EllipseCollection
     from matplotlib.patches import Rectangle
@@ -389,11 +334,6 @@ def plot_last_frame(
 
 
 def local_density_map(last: dict, sigma: Optional[float] = None, cell: Optional[float] = None) -> dict:
-    """
-    Fracción de empaquetamiento local phi_loc(r): histograma de posiciones suavizado con un
-    filtro gaussiano periódico (scipy.ndimage.gaussian_filter, mode='wrap'), multiplicado por
-    el volumen de una partícula. Devuelve el campo y su extensión.
-    """
     L, a, dim = float(last["L"]), float(last["a"]), int(last["dim"])
     sigma = 3.0 * a if sigma is None else sigma
     cell = 0.5 * a if cell is None else cell
@@ -406,7 +346,6 @@ def local_density_map(last: dict, sigma: Optional[float] = None, cell: Optional[
 
 
 def plot_density_map(last: dict, ax=None, vmax: Optional[float] = None, sigma: Optional[float] = None):
-    """Mapa de φ_local (en 3D, el corte central z = L/2)."""
     import matplotlib.pyplot as plt
 
     dm = local_density_map(last, sigma=sigma)
@@ -423,7 +362,6 @@ def plot_density_map(last: dict, ax=None, vmax: Optional[float] = None, sigma: O
 
 
 def plot_last_frame_gallery(last_paths: Iterable, ncols: int = 4, with_density: bool = False, panel: float = 3.6):
-    """Galería de últimos frames (uno por phi). Con with_density=True añade una fila de φ_local."""
     import matplotlib.pyplot as plt
 
     lasts = sorted((load_last_frame(p) for p in last_paths), key=lambda d: d["phi"])
